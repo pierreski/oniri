@@ -5,9 +5,8 @@
 //! and maximize it if so.
 
 use clap::{CommandFactory, Parser};
-use log::{debug, error, info};
+use log::{error, info};
 use niri_ipc::{Event, state::EventStreamState, state::EventStreamStatePart};
-use std::collections::HashMap;
 use std::process;
 
 mod args;
@@ -17,7 +16,7 @@ mod reclaim_space;
 mod size_compare; // https://github.com/Antiz96/oniri/issues/3
 mod socket_connections;
 mod window;
-mod windows_map;
+mod window_snapshot;
 
 fn main() {
     // Parse arguments
@@ -91,289 +90,150 @@ fn main() {
     // Gather state and create an outputs map
     // This can be dropped once https://github.com/Antiz96/oniri/issues/3 is resolved
     let mut state = EventStreamState::default();
-    let outputs = outputs_map::init_outputs_map(&mut action_socket).unwrap_or_else(|error| {
+    let mut outputs = outputs_map::init_outputs_map(&mut action_socket).unwrap_or_else(|error| {
         error!("{error:?}");
         process::exit(7);
     });
 
-    // Create a workspace/window(s) map and initialize it
-    let mut workspace_windows =
-        windows_map::init_windows_map(&mut action_socket).unwrap_or_else(|error| {
-            error!("{error:?}");
-            process::exit(5);
-        });
-
-    // Track windows that have moved workspaces until their tile size is properly recalculated
-    // in the "WindowLayoutsChanged" event
-    // This avoids comparing a window's old layout size against its new workspace output's resolution
-    // See https://github.com/Antiz96/oniri/issues/79 for details
-    // This can be dropped once https://github.com/Antiz96/oniri/issues/3 is resolved
-    let mut moved_windows_map = HashMap::<u64, u64>::new();
+    // Edges toggles need no focus change, so they may act on inactive
+    // workspaces. Column mode waits for the workspace to be active.
+    let mut reconciler =
+        window_snapshot::Reconciler::new(tiling_layout, first_only, edges_maximizing);
+    let mut initial_snapshot = true;
 
     // Read events gathered from the IPC socket
     let mut read_event = event_socket.read_events();
 
-    // Loop over events
+    // Loop over events. Every event reconciles desired state against
+    // current membership, so a missed or reordered event heals on the
+    // next one instead of leaving a window stuck.
     while let Ok(event) = read_event().inspect_err(|error| {
         error!("Failed to read Niri IPC event: {error:?}");
         process::exit(6);
     }) {
-        // Update state
-        // This can be dropped once https://github.com/Antiz96/oniri/issues/3 is resolved
+        // Capture the closed window's workspace before applying, so
+        // reclaim-space gates on that workspace, not the focused one.
+        let closed_workspace = match &event {
+            Event::WindowClosed { id } => state
+                .windows
+                .windows
+                .get(id)
+                .and_then(|window| window.workspace_id),
+            _ => None,
+        };
         state.apply(event.clone());
 
-        // Filter events
-        match event {
-            // Window being opened
-            Event::WindowOpenedOrChanged { window } => {
-                debug!("Trigger Event: Window Opened Or Changed");
-
-                let id = window.id;
-
-                // Workaround IPC limitation by checking if the window that triggered the event is
-                // in the same workspace.
-                //
-                // If not, track the previous workspace to act on it (if needed), for instance if the current
-                // window is moved to another workspace and there's only one window remaining on the
-                // previous one (which should therefore be maximized).
-                //
-                // This will differentiate between WindowOpened and WindowChanged.
-                let previous_ws = workspace_windows
-                    .iter()
-                    .find_map(|(&tracked_ws, windows)| windows.contains(&id).then_some(tracked_ws));
-
-                // Floating windows cannot/should not be maximized.
-                // If the window was tracked (i.e. it became floating), remove it from the map
-                // and maximize the window remaining (if it's the only one left)
-                if window.is_floating {
-                    let Some(old_ws) = previous_ws else {
-                        continue;
-                    };
-
-                    // Update the workspace/window(s) map
-                    for windows in workspace_windows.values_mut() {
-                        windows.retain(|&wid| wid != id);
-                    }
-
-                    if let Some(old_windows) = workspace_windows.get(&old_ws)
-                        && !first_only
-                        && old_windows.len() == 1
-                        && !size_compare::is_maximized(
-                            &state,
-                            &outputs,
-                            old_windows[0],
-                            tol_h,
-                            tol_w,
-                        )
-                    {
-                        window::maximize_window(
-                            &mut action_socket,
-                            &state,
-                            old_windows[0],
-                            edges_maximizing,
-                        )
-                        .unwrap_or_else(|error| {
-                            error!("{error:?}");
-                        });
-                    }
-
-                    continue;
-                }
-
-                let Some(ws) = window.workspace_id else {
-                    continue;
-                };
-
-                if previous_ws == Some(ws) {
-                    continue;
-                }
-
-                // Update the workspace/window(s) map
-                for windows in workspace_windows.values_mut() {
-                    windows.retain(|&wid| wid != id);
-                }
-
-                let windows = workspace_windows.entry(ws).or_default();
-                windows.push(id);
-
-                // Check if there's only one window in the current workspace & maximize it if so
-                match windows.len() {
-                    1 => {
-                        let first_window = windows[0];
-                        if !size_compare::is_maximized(&state, &outputs, first_window, tol_h, tol_w)
-                        {
-                            window::maximize_window(
-                                &mut action_socket,
-                                &state,
-                                first_window,
-                                edges_maximizing,
-                            )
-                            .unwrap_or_else(|error| {
-                                error!("{error:?}");
-                            });
-                        }
-                    }
-
-                    // If running in tiling layout mode, un-maximize the first window when a second one is opened
-                    2 if tiling_layout => {
-                        let first_window = windows[0];
-                        if size_compare::is_maximized(&state, &outputs, first_window, tol_h, tol_w)
-                        {
-                            window::maximize_window(
-                                &mut action_socket,
-                                &state,
-                                first_window,
-                                edges_maximizing,
-                            )
-                            .unwrap_or_else(|error| {
-                                error!("{error:?}");
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-
-                // If the window that triggered the event has been moved to another workspace:
-                if let Some(old_ws) = previous_ws
-                    && old_ws != ws
-                {
-                    // If there's one window left in the previous workspace, maximize it
-                    // (unless we're running in "first-only" mode).
-                    if !first_only
-                        && let Some(old_windows) = workspace_windows.get(&old_ws)
-                        && old_windows.len() == 1
-                    {
-                        let remaining = old_windows[0];
-
-                        if !size_compare::is_maximized(&state, &outputs, remaining, tol_h, tol_w) {
-                            window::maximize_window(
-                                &mut action_socket,
-                                &state,
-                                remaining,
-                                edges_maximizing,
-                            )
-                            .unwrap_or_else(|error| {
-                                error!("{error:?}");
-                            });
-                        }
-                    }
-
-                    // Track windows that have moved workspaces until their tile size is properly recalculated
-                    // in the "WindowLayoutsChanged" event
-                    // This avoids comparing a window's old layout size against its new workspace output's resolution
-                    // See https://github.com/Antiz96/oniri/issues/79 for details
-                    // This can be dropped once https://github.com/Antiz96/oniri/issues/3 is resolved
-                    moved_windows_map.insert(id, old_ws);
+        let mut layout_changed = Vec::new();
+        if let Event::WindowLayoutsChanged { changes } = &event {
+            layout_changed = changes.iter().map(|(id, _)| *id).collect();
+        }
+        let mut focus_changed = false;
+        match &event {
+            // niri has no outputs-changed event. Refresh on workspace
+            // changes and layout changes, since a resolution or scale
+            // change can surface as either.
+            Event::WorkspacesChanged { .. } | Event::WindowLayoutsChanged { .. } => {
+                match outputs_map::refresh_outputs_map(&mut action_socket) {
+                    Ok(updated) => outputs = updated,
+                    Err(error) => error!("Failed to refresh Niri outputs: {error:?}"),
                 }
             }
-
-            Event::WindowLayoutsChanged { changes } => {
-                for (id, _) in changes {
-                    if let Some(old_ws) = moved_windows_map.remove(&id) {
-                        // Retrieve updated window and workspace state
-                        let Some(window) = state.windows.windows.get(&id) else {
-                            continue;
-                        };
-
-                        let Some(ws) = window.workspace_id else {
-                            continue;
-                        };
-
-                        let Some(windows) = workspace_windows.get(&ws) else {
-                            continue;
-                        };
-
-                        // In tiling layout mode, un-maximize the current window
-                        // if it was previously the only window of its workspace but now isn't
-                        if tiling_layout
-                            && windows.len() > 1
-                            && let Some(&last_window) = windows.last()
-                            && workspace_windows
-                                .get(&old_ws)
-                                .is_none_or(|old_windows| old_windows.is_empty())
-                            && size_compare::is_maximized(
-                                &state,
-                                &outputs,
-                                last_window,
-                                tol_h,
-                                tol_w,
-                            )
-                        {
-                            window::maximize_window(
-                                &mut action_socket,
-                                &state,
-                                last_window,
-                                edges_maximizing,
-                            )
-                            .unwrap_or_else(|error| {
-                                error!("{error:?}");
-                            });
-                        }
-                    }
+            Event::WindowFocusChanged { .. } => {
+                focus_changed = true;
+            }
+            Event::WindowClosed { .. } if reclaim_space => {
+                if let Some(workspace_id) = closed_workspace {
+                    reclaim_closed_space(&state, workspace_id, &mut action_socket);
                 }
             }
-
-            // Window being closed
-            Event::WindowClosed { id } => {
-                debug!("Trigger Event: Window Closed");
-
-                let Some((_, windows)) = workspace_windows
-                    .iter_mut()
-                    .find(|(_, windows)| windows.contains(&id))
-                else {
-                    continue;
-                };
-
-                // Update the workspace vector
-                windows.retain(|&wid| wid != id);
-
-                // If running in "reclaim-space" mode, nudge the focus to close any empty space
-                // left by the closed windows (if needed)
-                if reclaim_space && windows.len() > 1 {
-                    // Get the ID of the newly focused window
-                    let Some(focused_id) = state
-                        .windows
-                        .windows
-                        .values()
-                        .find_map(|window| window.is_focused.then_some(window.id))
-                    // Logging this scenario in case it ever happens but, given we execute this only
-                    // if we have more than a single window, this should technically be impossible
-                    //
-                    // An `.expect()` could be safely used here technically but, in the eventuality where
-                    // the state is somehow inconsistent, this isn't worth a panic in my opinion
-                    else {
-                        error!("No focused window found after closing window");
-                        continue;
-                    };
-
-                    // If it is last in the viewport, nudge focus left / right to re-center it
-                    if reclaim_space::is_last(&state, focused_id) {
-                        reclaim_space::nudge_focus(&mut action_socket).unwrap_or_else(|error| {
-                            error!("{error:?}");
-                        });
-                    }
-                }
-
-                // Skip if running in "first only" mode
-                if first_only {
-                    continue;
-                }
-
-                // Check if there's only one window in the workspace/window(s) map & maximize it if so
-                if windows.len() != 1 {
-                    continue;
-                }
-
-                let id = windows[0];
-                if !size_compare::is_maximized(&state, &outputs, id, tol_h, tol_w) {
-                    window::maximize_window(&mut action_socket, &state, id, edges_maximizing)
-                        .unwrap_or_else(|error| {
-                            error!("{error:?}");
-                        });
-                }
-            }
-            // Ignore other events
             _ => {}
         }
+
+        let windows = state
+            .windows
+            .windows
+            .values()
+            .map(|window| {
+                let workspace = window
+                    .workspace_id
+                    .and_then(|ws_id| state.workspaces.workspaces.get(&ws_id));
+                window_snapshot::WindowState {
+                    id: window.id,
+                    workspace_id: window.workspace_id,
+                    is_floating: window.is_floating,
+                    maximized: size_compare::is_maximized(
+                        &state, &outputs, window.id, tol_w, tol_h,
+                    ),
+                    workspace_active: workspace.is_some_and(|ws| ws.is_active),
+                    output: workspace.and_then(|ws| ws.output.clone()),
+                    is_focused: window.is_focused,
+                    column_pos: window.layout.pos_in_scrolling_layout,
+                    output_size: workspace
+                        .and_then(|ws| ws.output.as_ref())
+                        .and_then(|name| outputs.get(name))
+                        .and_then(|output| output.logical.as_ref())
+                        .map(|logical| (logical.width as i32, logical.height as i32)),
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let (actions, view_focus) =
+            reconciler.reconcile(&windows, &layout_changed, focus_changed, initial_snapshot);
+        if matches!(event, Event::WindowsChanged { .. }) {
+            initial_snapshot = false;
+        }
+
+        for (window_id, desired_maximized) in actions {
+            match window::set_window_maximized(
+                &mut action_socket,
+                &state,
+                window_id,
+                edges_maximizing,
+            ) {
+                Ok(()) => reconciler.action_issued(window_id, desired_maximized),
+                Err(error) => {
+                    error!("{error:?}");
+                    reconciler.action_failed(window_id, desired_maximized);
+                }
+            }
+        }
+
+        // Once a collapse batch's geometry has landed, niri still
+        // keeps the view scrolled to the column that was maximized,
+        // leaving left columns off screen. The reconciler defers
+        // these focus actions until the tiling geometry reports in:
+        // focus the leftmost window, then restore the original focus.
+        for window_id in view_focus {
+            if let Err(error) = window::focus_window(&mut action_socket, window_id) {
+                error!("{error:?}");
+            }
+        }
+    }
+}
+
+/// In reclaim-space mode, nudge focus after a close leaves a gap at the
+/// edge of the viewport. Only when the workspace still has company: a
+/// lone remaining window is maximized by reconciliation instead.
+fn reclaim_closed_space(
+    state: &EventStreamState,
+    closed_workspace: u64,
+    action_socket: &mut niri_ipc::socket::Socket,
+) {
+    let Some(focused) = state.windows.windows.values().find(|w| w.is_focused) else {
+        return;
+    };
+    if focused.workspace_id != Some(closed_workspace) {
+        return;
+    }
+    let remaining = state
+        .windows
+        .windows
+        .values()
+        .filter(|w| w.workspace_id == Some(closed_workspace) && !w.is_floating)
+        .count();
+    if remaining > 1 && reclaim_space::is_last(state, focused.id) {
+        reclaim_space::nudge_focus(action_socket).unwrap_or_else(|error| {
+            error!("{error:?}");
+        });
     }
 }
