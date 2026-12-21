@@ -8,6 +8,20 @@ use niri_ipc::{Output, Request, Response, socket::Socket};
 use std::collections::HashMap;
 
 pub fn init_outputs_map(action_socket: &mut Socket) -> anyhow::Result<HashMap<String, Output>> {
+    let outputs = request_outputs_map(action_socket)?;
+
+    for name in outputs.keys() {
+        info!("Registered output: {name}");
+    }
+
+    Ok(outputs)
+}
+
+pub fn refresh_outputs_map(action_socket: &mut Socket) -> anyhow::Result<HashMap<String, Output>> {
+    request_outputs_map(action_socket)
+}
+
+fn request_outputs_map(action_socket: &mut Socket) -> anyhow::Result<HashMap<String, Output>> {
     let response = action_socket
         .send(Request::Outputs)
         .context("Failed to get outputs list")?;
@@ -17,10 +31,6 @@ pub fn init_outputs_map(action_socket: &mut Socket) -> anyhow::Result<HashMap<St
             "Unexpected response to outputs request by the niri IPC"
         ));
     };
-
-    for name in outputs.keys() {
-        info!("Registered output: {name}");
-    }
 
     Ok(outputs)
 }
