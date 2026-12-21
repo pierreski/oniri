@@ -462,3 +462,855 @@ impl Reconciler {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fake compositor: geometry flips when an action is applied, and the
+    /// matching layout event is delivered on the next reconcile.
+    struct Harness {
+        reconciler: Reconciler,
+        windows: Vec<WindowState>,
+        pending_layout: Vec<u64>,
+        last_view: Vec<u64>,
+    }
+
+    impl Harness {
+        fn new(tiling: bool, first_only: bool) -> Self {
+            Self {
+                reconciler: Reconciler::new(tiling, first_only, false),
+                windows: Vec::new(),
+                pending_layout: Vec::new(),
+                last_view: Vec::new(),
+            }
+        }
+
+        fn add(&mut self, id: u64, workspace: u64, maximized: bool) {
+            self.windows.push(WindowState {
+                id,
+                workspace_id: Some(workspace),
+                is_floating: false,
+                maximized: Some(maximized),
+                workspace_active: true,
+                output: Some("DP-1".to_string()),
+                output_size: Some((1920, 1080)),
+                is_focused: false,
+                column_pos: None,
+            });
+        }
+
+        fn get(&mut self, id: u64) -> &mut WindowState {
+            self.windows.iter_mut().find(|w| w.id == id).unwrap()
+        }
+
+        fn remove(&mut self, id: u64) {
+            self.windows.retain(|w| w.id != id);
+        }
+
+        /// Reconcile, apply returned actions to fake geometry, and return
+        /// the actions. Layout events for applied actions arrive on the
+        /// next step, like the real event stream.
+        fn step(&mut self) -> Vec<(u64, bool)> {
+            self.step_initial(false)
+        }
+
+        fn step_initial(&mut self, initial: bool) -> Vec<(u64, bool)> {
+            let layout = std::mem::take(&mut self.pending_layout);
+            let (actions, view) =
+                self.reconciler
+                    .reconcile(&self.windows.clone(), &layout, false, initial);
+            self.last_view = view;
+            for &(id, desired) in &actions {
+                self.reconciler.action_issued(id, desired);
+                self.get(id).maximized = Some(desired);
+                self.pending_layout.push(id);
+            }
+            actions
+        }
+
+        /// Deliver a layout event for a window whose geometry the test
+        /// changed by hand, as a manual maximize or unmaximize would.
+        fn place(&mut self, id: u64, column: usize, focused: bool) {
+            let window = self.get(id);
+            window.column_pos = Some((column, 0));
+            window.is_focused = focused;
+        }
+
+        fn manual_layout(&mut self, id: u64) {
+            self.pending_layout.push(id);
+        }
+    }
+
+    #[test]
+    fn lone_window_maximizes_and_second_window_collapses_it_in_tiling_mode() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        assert_eq!(h.step(), vec![(1, true)]);
+        assert_eq!(h.step(), vec![]);
+
+        h.add(2, 10, false);
+        assert_eq!(h.step(), vec![(1, false)]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn without_tiling_mode_second_window_leaves_first_maximized() {
+        let mut h = Harness::new(false, false);
+        h.add(1, 10, false);
+        assert_eq!(h.step(), vec![(1, true)]);
+        h.add(2, 10, false);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn closing_second_window_remaximizes_the_remaining_one() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.step();
+        h.add(2, 10, false);
+        h.step();
+        h.step();
+        h.remove(2);
+        assert_eq!(h.step(), vec![(1, true)]);
+    }
+
+    #[test]
+    fn manually_maximized_window_is_never_collapsed_by_tiling() {
+        let mut h = Harness::new(true, false);
+        // Window 1 was maximized by hand before Oniri ever acted.
+        h.add(1, 10, true);
+        assert_eq!(h.step_initial(true), vec![]);
+        h.add(2, 10, false);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.step(), vec![]);
+        // Company leaves and returns. Still manual, still untouched.
+        h.remove(2);
+        assert_eq!(h.step(), vec![]);
+        h.add(3, 10, false);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn app_opening_alone_already_maximized_is_adopted_and_collapses() {
+        let mut h = Harness::new(true, false);
+        h.step_initial(true);
+        // Discord/Chrome/Signal restore maximized state on launch.
+        h.add(1, 10, true);
+        assert_eq!(h.step(), vec![]);
+        h.add(2, 10, false);
+        assert_eq!(h.step(), vec![(1, false)]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn startup_singleton_maximized_before_oniri_stays_manual() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, true);
+        assert_eq!(h.step_initial(true), vec![]);
+        h.add(2, 10, false);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn two_apps_restoring_maximized_with_company_are_adopted_and_collapse() {
+        let mut h = Harness::new(true, false);
+        h.step_initial(true);
+        // Discord and Chrome both restore maximized state on launch.
+        // Neither was maximized by hand during the session, so both
+        // are adopted and tiling collapses both.
+        h.add(1, 10, true);
+        h.add(2, 10, true);
+        assert_eq!(h.step(), vec![(1, false), (2, false)]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn startup_pair_maximized_before_oniri_stays_manual() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, true);
+        h.add(2, 10, true);
+        assert_eq!(h.step_initial(true), vec![]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn manual_maximize_after_seen_unmaximized_is_not_adopted() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        assert_eq!(h.step_initial(true), vec![]);
+        h.get(1).maximized = Some(true);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.get(1).maximized, Some(true));
+    }
+
+    #[test]
+    fn manual_maximize_in_a_pair_survives_moves_and_settle() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        assert_eq!(h.step_initial(true), vec![]);
+        // User maximizes window 2 by hand inside the pair.
+        h.get(2).maximized = Some(true);
+        h.manual_layout(2);
+        assert_eq!(h.step(), vec![]);
+        // Move it next to another window on a different workspace.
+        // Window 3 alone maximizes, then collapses when window 2 joins.
+        // Window 1 alone re-maximizes. Manual window 2 never toggles.
+        h.add(3, 20, false);
+        assert_eq!(h.step(), vec![(3, true)]);
+        h.step();
+        h.get(2).workspace_id = Some(20);
+        assert_eq!(h.step(), vec![(1, true), (3, false)]);
+        h.manual_layout(2);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.get(2).maximized, Some(true));
+    }
+
+    #[test]
+    fn fullscreen_window_reads_as_manual_and_is_not_collapsed() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        assert_eq!(h.step_initial(true), vec![]);
+        // Window 2 goes fullscreen by hand. Geometry matches the
+        // output, the same as maximized.
+        h.get(2).maximized = Some(true);
+        h.manual_layout(2);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.get(2).maximized, Some(true));
+    }
+
+    #[test]
+    fn manual_unmaximize_of_lone_window_is_not_fought() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        assert_eq!(h.step(), vec![(1, true)]);
+        h.step();
+        h.get(1).maximized = Some(false);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.step(), vec![]);
+        // A second window comes and goes. The new lone epoch maximizes.
+        h.add(2, 10, false);
+        assert_eq!(h.step(), vec![]);
+        h.remove(2);
+        assert_eq!(h.step(), vec![(1, true)]);
+    }
+
+    #[test]
+    fn manual_remaximize_after_manual_unmaximize_stays_manual() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.step();
+        h.step();
+        h.get(1).maximized = Some(false);
+        h.manual_layout(1);
+        h.step();
+        h.get(1).maximized = Some(true);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+        h.add(2, 10, false);
+        // The user maximized it last, so tiling does not collapse it.
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn startup_singleton_already_maximized_is_left_alone() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, true);
+        h.add(2, 20, false);
+        assert_eq!(h.step_initial(true), vec![(2, true)]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn unknown_geometry_never_toggles() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.get(1).maximized = None;
+        // Snapshot arrived before workspace/output data.
+        assert_eq!(h.step_initial(true), vec![]);
+        assert_eq!(h.step(), vec![]);
+        // Geometry arrives and already reads maximized. No wrong toggle.
+        h.get(1).maximized = Some(true);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn inactive_workspace_waits_until_activated_in_column_mode() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.get(1).workspace_active = false;
+        assert_eq!(h.step_initial(true), vec![]);
+        h.get(1).workspace_active = true;
+        assert_eq!(h.step(), vec![(1, true)]);
+    }
+
+    #[test]
+    fn edges_mode_acts_on_inactive_workspaces() {
+        let mut r = Reconciler::new(true, false, true);
+        let windows = vec![WindowState {
+            id: 1,
+            workspace_id: Some(10),
+            is_floating: false,
+            maximized: Some(false),
+            workspace_active: false,
+            output: Some("DP-1".to_string()),
+            output_size: Some((1920, 1080)),
+            is_focused: false,
+            column_pos: None,
+        }];
+        assert_eq!(r.reconcile(&windows, &[], false, true).0, vec![(1, true)]);
+    }
+
+    #[test]
+    fn edges_mode_toggles_only_when_geometry_disagrees() {
+        // Edges mode toggles like upstream, so the geometry guard is
+        // what prevents toggling an already-maximized window off.
+        let window = |maximized| WindowState {
+            id: 1,
+            workspace_id: Some(10),
+            is_floating: false,
+            maximized,
+            workspace_active: true,
+            output: Some("DP-1".to_string()),
+            output_size: Some((1920, 1080)),
+            is_focused: false,
+            column_pos: None,
+        };
+        let mut r = Reconciler::new(true, false, true);
+        assert_eq!(
+            r.reconcile(&[window(Some(true))], &[], false, true).0,
+            vec![]
+        );
+        let mut r = Reconciler::new(true, false, true);
+        assert_eq!(r.reconcile(&[window(None)], &[], false, true).0, vec![]);
+        let mut r = Reconciler::new(true, false, true);
+        assert_eq!(
+            r.reconcile(&[window(Some(false))], &[], false, true).0,
+            vec![(1, true)]
+        );
+    }
+
+    #[test]
+    fn first_only_maximizes_new_singletons_not_startup_or_remaining() {
+        let mut h = Harness::new(true, true);
+        h.add(1, 10, false);
+        assert_eq!(h.step_initial(true), vec![]);
+        // A window first seen alone after startup is eligible.
+        h.add(2, 20, false);
+        assert_eq!(h.step(), vec![(2, true)]);
+        h.step();
+        // Last remaining after a close is not maximized in first-only.
+        h.add(3, 30, false);
+        h.add(4, 30, false);
+        assert_eq!(h.step(), vec![]);
+        h.remove(4);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn move_between_workspaces_on_same_output_maximizes_immediately() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        h.step_initial(true);
+        h.get(2).workspace_id = Some(20);
+        assert_eq!(h.step(), vec![(1, true), (2, true)]);
+    }
+
+    #[test]
+    fn move_to_occupied_workspace_collapses_oniri_and_adopted() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        assert_eq!(h.step(), vec![(1, true)]);
+        h.step();
+        h.add(2, 20, true); // opened alone already maximized, so adopted
+        assert_eq!(h.step(), vec![]);
+        h.get(1).workspace_id = Some(20);
+        // Both collapse: window 1 Oniri maximized, window 2 adopted.
+        assert_eq!(h.step(), vec![(1, false), (2, false)]);
+    }
+
+    #[test]
+    fn monitor_move_waits_for_layout_before_toggling() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        h.step_initial(true);
+        // Window 2 moves alone to a workspace on another monitor. Its
+        // tile size still describes the old output, so geometry reads
+        // maximized against the smaller monitor. Toggling now would
+        // unmaximize it.
+        h.get(2).workspace_id = Some(20);
+        h.get(2).output = Some("HDMI-1".to_string());
+        h.get(2).output_size = Some((1366, 768));
+        h.get(2).maximized = Some(true);
+        assert_eq!(h.step(), vec![(1, true)]);
+        // Layout lands with the true, unmaximized size.
+        h.get(2).maximized = Some(false);
+        h.manual_layout(2);
+        assert_eq!(h.step(), vec![(2, true)]);
+    }
+
+    #[test]
+    fn workspace_moved_to_another_output_waits_for_layout() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        assert_eq!(h.step(), vec![(1, true)]);
+        h.step();
+        // Whole workspace moves to a smaller monitor. Stale tile size
+        // reads unmaximized against it until layout settles.
+        h.get(1).output = Some("HDMI-1".to_string());
+        h.get(1).output_size = Some((1366, 768));
+        h.get(1).maximized = Some(false);
+        assert_eq!(h.step(), vec![]);
+        h.get(1).maximized = Some(true);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn output_disconnect_with_unknown_geometry_never_toggles() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.step();
+        h.step();
+        h.get(1).output = None;
+        h.get(1).output_size = None;
+        h.get(1).maximized = None;
+        assert_eq!(h.step(), vec![]);
+        // Workspace lands on the remaining monitor, still maximized.
+        h.get(1).output = Some("HDMI-1".to_string());
+        h.get(1).output_size = Some((1366, 768));
+        h.get(1).maximized = Some(true);
+        assert_eq!(h.step(), vec![]);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn in_flight_toggle_is_not_reissued_on_unrelated_events() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        // Issue the toggle but keep stale geometry, as the real stream
+        // does until the layout event arrives.
+        let actions = h
+            .reconciler
+            .reconcile(&h.windows.clone(), &[], false, false)
+            .0;
+        assert_eq!(actions, vec![(1, true)]);
+        h.reconciler.action_issued(1, true);
+        assert_eq!(
+            h.reconciler
+                .reconcile(&h.windows.clone(), &[], false, false)
+                .0,
+            vec![]
+        );
+        assert_eq!(
+            h.reconciler
+                .reconcile(&h.windows.clone(), &[99], false, false)
+                .0,
+            vec![]
+        );
+        // Layout event lands. Geometry now agrees, nothing to do.
+        h.get(1).maximized = Some(true);
+        assert_eq!(
+            h.reconciler
+                .reconcile(&h.windows.clone(), &[1], false, false)
+                .0,
+            vec![]
+        );
+    }
+
+    #[test]
+    fn failed_action_retries_on_focus_change_not_every_event() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        let actions = h
+            .reconciler
+            .reconcile(&h.windows.clone(), &[], false, false)
+            .0;
+        assert_eq!(actions, vec![(1, true)]);
+        // Main records failure without recording issuance.
+        h.reconciler.action_failed(1, true);
+        assert_eq!(
+            h.reconciler
+                .reconcile(&h.windows.clone(), &[], false, false)
+                .0,
+            vec![]
+        );
+        assert_eq!(
+            h.reconciler
+                .reconcile(&h.windows.clone(), &[], true, false)
+                .0,
+            vec![(1, true)]
+        );
+    }
+
+    #[test]
+    fn window_closing_mid_flight_leaves_no_stale_state() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 20, false);
+        assert_eq!(h.step(), vec![(1, true), (2, true)]);
+        // Window 1 closes before its layout event. No action targets
+        // it from stale bookkeeping. Window 2 was maximized by Oniri,
+        // so it collapses next to company. Window 3 first appears
+        // maximized, so it is adopted and collapses too.
+        h.remove(1);
+        h.add(3, 20, true);
+        assert_eq!(h.step(), vec![(2, false), (3, false)]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn floating_window_is_ignored_and_remaining_window_maximizes() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        h.step_initial(true);
+        h.get(2).is_floating = true;
+        assert_eq!(h.step(), vec![(1, true)]);
+        h.step();
+        // Tiling again counts as company and collapses window 1.
+        h.get(2).is_floating = false;
+        h.get(2).maximized = Some(false);
+        assert_eq!(h.step(), vec![(1, false)]);
+    }
+
+    #[test]
+    fn column_reorder_collapses_the_window_oniri_maximized() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.step();
+        h.step();
+        // User reorders columns, then a second window opens. Membership
+        // order in the snapshot no longer puts window 1 first.
+        h.windows.clear();
+        h.add(2, 10, false);
+        h.add(1, 10, true);
+        assert_eq!(h.step(), vec![(1, false)]);
+    }
+
+    #[test]
+    fn two_monitors_reconcile_independently() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 20, false);
+        h.get(2).output = Some("HDMI-1".to_string());
+        assert_eq!(h.step_initial(true), vec![(1, true), (2, true)]);
+        h.step();
+        h.add(3, 20, false);
+        h.get(3).output = Some("HDMI-1".to_string());
+        assert_eq!(h.step(), vec![(2, false)]);
+        assert_eq!(h.get(1).maximized, Some(true));
+    }
+
+    #[test]
+    fn swap_windows_between_workspaces_keeps_both_maximized() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 20, false);
+        h.step_initial(true);
+        h.step();
+        h.get(1).workspace_id = Some(20);
+        h.get(2).workspace_id = Some(10);
+        assert_eq!(h.step(), vec![]);
+        h.manual_layout(1);
+        h.manual_layout(2);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn in_flight_entry_heals_when_geometry_arrives_without_layout_event() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        let actions = h
+            .reconciler
+            .reconcile(&h.windows.clone(), &[], false, false)
+            .0;
+        assert_eq!(actions, vec![(1, true)]);
+        h.reconciler.action_issued(1, true);
+        // Geometry reaches the desired state through another event and
+        // no layout event ever comes. The window must not wedge: a
+        // later manual unmaximize is observed and not fought.
+        h.get(1).maximized = Some(true);
+        assert_eq!(
+            h.reconciler
+                .reconcile(&h.windows.clone(), &[], false, false)
+                .0,
+            vec![]
+        );
+        h.get(1).maximized = Some(false);
+        assert_eq!(
+            h.reconciler
+                .reconcile(&h.windows.clone(), &[1], false, false)
+                .0,
+            vec![]
+        );
+    }
+
+    #[test]
+    fn first_only_eligibility_is_consumed_by_company() {
+        let mut h = Harness::new(true, true);
+        h.add(1, 10, false);
+        h.step_initial(true);
+        h.add(2, 20, false);
+        assert_eq!(h.step(), vec![(2, true)]);
+        h.step();
+        h.add(3, 20, false);
+        assert_eq!(h.step(), vec![(2, false)]);
+        h.step();
+        h.remove(3);
+        // Last remaining again, but first-only does not re-maximize.
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn manual_unmaximize_of_manually_maximized_lone_window_is_not_fought() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, true);
+        assert_eq!(h.step_initial(true), vec![]);
+        h.get(1).maximized = Some(false);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn window_that_never_reaches_output_size_is_toggled_once_per_epoch() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        // Toggle issued, but geometry never reaches maximized, as with
+        // a max-size cap or a bar wider than the tolerance.
+        let actions = h
+            .reconciler
+            .reconcile(&h.windows.clone(), &[], false, false)
+            .0;
+        assert_eq!(actions, vec![(1, true)]);
+        h.reconciler.action_issued(1, true);
+        for _ in 0..4 {
+            assert_eq!(
+                h.reconciler
+                    .reconcile(&h.windows.clone(), &[1], false, false)
+                    .0,
+                vec![]
+            );
+        }
+        // Company flips the desired state and ends the epoch. The
+        // window was recorded as Oniri-maximized, geometry reads
+        // unmaximized, so no collapse toggle is needed.
+        h.add(2, 10, false);
+        assert_eq!(h.step(), vec![]);
+        h.remove(2);
+        assert_eq!(h.step(), vec![(1, true)]);
+    }
+
+    #[test]
+    fn same_size_monitor_move_maximizes_without_layout_event() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        h.step_initial(true);
+        h.get(2).workspace_id = Some(20);
+        h.get(2).output = Some("HDMI-1".to_string());
+        // Same output size, so geometry carries over and no layout
+        // event is needed.
+        assert_eq!(h.step(), vec![(1, true), (2, true)]);
+    }
+
+    #[test]
+    fn float_and_unfloat_preserves_manual_state_and_ownership() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        assert_eq!(h.step(), vec![(1, true)]);
+        h.step();
+        h.get(1).maximized = Some(false);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+        h.get(1).is_floating = true;
+        assert_eq!(h.step(), vec![]);
+        h.get(1).is_floating = false;
+        // Manual unmaximize survives the float epoch.
+        assert_eq!(h.step(), vec![]);
+
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        assert_eq!(h.step(), vec![(1, true)]);
+        h.step();
+        h.get(1).is_floating = true;
+        assert_eq!(h.step(), vec![]);
+        h.get(1).is_floating = false;
+        assert_eq!(h.step(), vec![]);
+        h.add(2, 10, false);
+        // Ownership survives, so tiling still collapses window 1.
+        assert_eq!(h.step(), vec![(1, false)]);
+    }
+
+    #[test]
+    fn disconnect_then_smaller_output_waits_for_layout() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.step();
+        h.step();
+        h.get(1).output = None;
+        h.get(1).output_size = None;
+        h.get(1).maximized = None;
+        assert_eq!(h.step(), vec![]);
+        // Lands on a smaller monitor with stale geometry reading
+        // unmaximized. The guard arms from the last known size, so
+        // no toggle fires before layout settles.
+        h.get(1).output = Some("HDMI-1".to_string());
+        h.get(1).output_size = Some((1366, 768));
+        h.get(1).maximized = Some(false);
+        assert_eq!(h.step(), vec![]);
+        h.get(1).maximized = Some(true);
+        h.manual_layout(1);
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn first_only_window_moved_alone_is_not_eligible() {
+        let mut h = Harness::new(true, true);
+        h.add(1, 10, false);
+        h.add(2, 10, false);
+        assert_eq!(h.step_initial(true), vec![]);
+        h.get(2).workspace_id = Some(20);
+        // First-only acts on windows first opened alone, not on
+        // windows moved alone.
+        assert_eq!(h.step(), vec![]);
+    }
+
+    #[test]
+    fn collapse_view_restore_waits_for_geometry_to_land() {
+        let mut h = Harness::new(true, false);
+        h.step_initial(true);
+        // Chrome + Chrome: both restore maximized, second one focused.
+        // Unmaximizing restores column widths but niri keeps the view
+        // scrolled to the right column, so the left column sits off
+        // screen. Focus leftmost, then put focus back. The restore
+        // must wait until reported geometry actually flips to tiling:
+        // focusing while both columns are still full width leaves the
+        // view where it was.
+        h.add(1, 10, true);
+        h.add(2, 10, true);
+        h.place(1, 0, false);
+        h.place(2, 1, true);
+        assert_eq!(h.step(), vec![(1, false), (2, false)]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+        // Stale geometry rounds, as in the live log: toggles sent but
+        // both windows still report maximized. No focus actions yet.
+        h.get(1).maximized = Some(true);
+        h.get(2).maximized = Some(true);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+        // Geometry lands. Restore fires exactly once.
+        h.get(1).maximized = Some(false);
+        h.get(2).maximized = Some(false);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.last_view, vec![1, 2]);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn pending_view_restore_expires_if_geometry_never_lands() {
+        let mut h = Harness::new(true, false);
+        h.step_initial(true);
+        h.add(1, 10, true);
+        h.add(2, 10, true);
+        h.place(1, 0, false);
+        h.place(2, 1, true);
+        assert_eq!(h.step(), vec![(1, false), (2, false)]);
+        // Geometry never flips. The pending restore expires instead
+        // of firing much later against a view the user has settled.
+        h.get(1).maximized = Some(true);
+        h.get(2).maximized = Some(true);
+        for _ in 0..25 {
+            assert_eq!(h.step(), vec![]);
+            assert_eq!(h.last_view, Vec::<u64>::new());
+        }
+        h.get(1).maximized = Some(false);
+        h.get(2).maximized = Some(false);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn manual_focus_change_cancels_pending_view_restore() {
+        let mut h = Harness::new(true, false);
+        h.step_initial(true);
+        h.add(1, 10, true);
+        h.add(2, 10, true);
+        h.place(1, 0, false);
+        h.place(2, 1, true);
+        assert_eq!(h.step(), vec![(1, false), (2, false)]);
+        // The user moves focus by hand before geometry lands. Do not
+        // fight them with a restore afterwards.
+        h.get(1).maximized = Some(true);
+        h.get(2).maximized = Some(true);
+        h.place(1, 0, true);
+        h.place(2, 1, false);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+        h.place(1, 0, false);
+        h.place(2, 1, true);
+        h.get(1).maximized = Some(false);
+        h.get(2).maximized = Some(false);
+        assert_eq!(h.step(), vec![]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn collapse_with_focused_leftmost_needs_no_view_fix() {
+        let mut h = Harness::new(true, false);
+        h.step_initial(true);
+        h.add(1, 10, true);
+        h.add(2, 10, true);
+        h.place(1, 0, true);
+        h.place(2, 1, false);
+        assert_eq!(h.step(), vec![(1, false), (2, false)]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn collapse_on_unfocused_workspace_never_steals_focus() {
+        let mut h = Harness::new(true, false);
+        h.step_initial(true);
+        h.add(1, 10, true);
+        h.add(2, 10, true);
+        h.place(1, 0, false);
+        h.place(2, 1, false);
+        // Focus is on another workspace entirely.
+        h.add(3, 20, false);
+        h.place(3, 0, true);
+        h.step();
+        assert_eq!(h.last_view, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn maximize_batch_never_scrolls_the_view() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, false);
+        h.place(1, 0, true);
+        assert_eq!(h.step(), vec![(1, true)]);
+        assert_eq!(h.last_view, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn repeated_reconcile_is_idempotent() {
+        let mut h = Harness::new(true, false);
+        h.add(1, 10, true);
+        h.add(2, 10, false);
+        for _ in 0..3 {
+            assert_eq!(h.step_initial(true), vec![]);
+        }
+    }
+}

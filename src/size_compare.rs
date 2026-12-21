@@ -71,3 +71,23 @@ fn matches_output_size(
 ) -> bool {
     (output_size.0 - tile_size.0).abs() <= tol_w && (output_size.1 - tile_size.1).abs() <= tol_h
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximize_detection_uses_current_monitor_size() {
+        let tile_size = (1920, 1080);
+        assert!(matches_output_size(tile_size, (1920, 1080), 0, 0));
+        assert!(!matches_output_size(tile_size, (2560, 1440), 0, 0));
+        assert!(matches_output_size((2560, 1440), (2560, 1440), 0, 0));
+    }
+
+    #[test]
+    fn maximize_detection_applies_width_and_height_tolerances_separately() {
+        assert!(matches_output_size((1918, 1079), (1920, 1080), 2, 1));
+        assert!(!matches_output_size((1917, 1079), (1920, 1080), 2, 1));
+        assert!(!matches_output_size((1918, 1078), (1920, 1080), 2, 1));
+    }
+}
